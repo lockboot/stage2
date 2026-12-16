@@ -81,6 +81,11 @@ lock:
 update-vaportpm: docker-build-base
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) $(CARGO) update -p vaportpm-attest
 
+# Re-lock the workspace's own crates (after a version bump); every dependency stays as locked.
+.PHONY: update-lock
+update-lock: docker-build-base
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) $(CARGO) update --workspace
+
 check:
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) $(CARGO) check --workspace --all-targets --locked
 
