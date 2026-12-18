@@ -81,6 +81,11 @@ lock:
 update-vaportpm: docker-build-base
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) $(CARGO) update -p vaportpm-attest
 
+# Re-lock the workspace's own crates (after a version bump); every dependency stays as locked.
+.PHONY: update-lock
+update-lock: docker-build-base
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) $(CARGO) update --workspace
+
 check:
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) $(CARGO) check --workspace --all-targets --locked
 
@@ -139,6 +144,34 @@ pack-%: docker-build-base docker-build-erofs
 			"target/$*-unknown-linux-musl/release/examples/$(INIT_PAYLOAD)" \
 			"build/$*/pack/stage2"
 	@echo "packed stage2 ($(INIT_PAYLOAD)): $$(stat -c%s build/$*/pack/stage2) bytes"
+
+# ---- erofs-builder: does a packed rootfs keep the container's metadata? ----
+# Packs a fixture tar (tools/test-erofs-builder/mk-fixture.py) through the builder as root, as the
+# calling user and as an unrelated uid, on stdin and as a file; every payload must be byte-identical
+# and its rootfs.erofs must carry the tar's metadata (check.sh, run in the builder image). A single
+# binary packed as two uids must also come out identical.
+EROFS_TEST := build/test-erofs-builder
+EROFS_PACK  = $(DOCKER_RUN) -i $(1) $(EROFS_IMAGE)
+.PHONY: test-erofs-builder
+test-erofs-builder: docker-build-base docker-build-erofs
+	@mkdir -p $(EROFS_TEST)
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) python3 tools/test-erofs-builder/mk-fixture.py $(EROFS_TEST)/fixture.tar
+	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) python3 tools/test-erofs-builder/mk-fixture.py --root $(EROFS_TEST)/fixture-root.tar
+	$(call EROFS_PACK,) - - < $(EROFS_TEST)/fixture.tar > $(EROFS_TEST)/stdin-root.zip
+	$(call EROFS_PACK,$(DOCKER_SAMEUSER)) - - < $(EROFS_TEST)/fixture.tar > $(EROFS_TEST)/stdin-user.zip
+	$(call EROFS_PACK,-u 4321:4321) - - < $(EROFS_TEST)/fixture.tar > $(EROFS_TEST)/stdin-4321.zip
+	$(call EROFS_PACK,$(DOCKER_SAMEUSER)) $(EROFS_TEST)/fixture.tar - > $(EROFS_TEST)/file-user.zip
+	$(call EROFS_PACK,$(DOCKER_SAMEUSER)) tools/test-erofs-builder/mk-fixture.py - > $(EROFS_TEST)/binary-user.zip
+	$(call EROFS_PACK,-u 4321:4321) tools/test-erofs-builder/mk-fixture.py - > $(EROFS_TEST)/binary-4321.zip
+	$(call EROFS_PACK,$(DOCKER_SAMEUSER)) - - < $(EROFS_TEST)/fixture-root.tar > $(EROFS_TEST)/root-entry.zip
+	@cd $(EROFS_TEST) && sha256sum *.zip
+	$(DOCKER_RUN) --entrypoint /bin/sh $(EROFS_IMAGE) tools/test-erofs-builder/check.sh $(EROFS_TEST)/stdin-user.zip 0 0 0755
+	$(DOCKER_RUN) --entrypoint /bin/sh $(EROFS_IMAGE) tools/test-erofs-builder/check.sh $(EROFS_TEST)/root-entry.zip 7 7 0700
+	cmp $(EROFS_TEST)/stdin-root.zip $(EROFS_TEST)/stdin-user.zip
+	cmp $(EROFS_TEST)/stdin-root.zip $(EROFS_TEST)/stdin-4321.zip
+	cmp $(EROFS_TEST)/stdin-root.zip $(EROFS_TEST)/file-user.zip
+	cmp $(EROFS_TEST)/binary-user.zip $(EROFS_TEST)/binary-4321.zip
+	@echo "test-erofs-builder: PASS"
 
 clean:
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) $(BUILD_IMAGE) $(CARGO) clean

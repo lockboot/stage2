@@ -83,23 +83,47 @@ OUT="${2:?missing <out>; see 'mkruntime.sh --help'}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/root"
-
-# Rootfs source -> $work/root. Four shapes; the tar-on-stdin form keeps docker out of this script
-# (see the `docker export` example in --help). The loader execs /init, so a bare binary lands there.
-if [ "$SRC_ROOTFS" = "-" ]; then
-    tar -x -C "$work/root"                              # tar stream on stdin
-elif [ -d "$SRC_ROOTFS" ]; then
-    cp -a "$SRC_ROOTFS/." "$work/root/"                 # directory, verbatim
-elif tar -tf "$SRC_ROOTFS" >/dev/null 2>&1; then
-    tar -x -C "$work/root" -f "$SRC_ROOTFS"             # a tar archive file
-else
-    install -m 0755 "$SRC_ROOTFS" "$work/root/init"     # single executable -> /init
-fi
 
 # 1) erofs (deterministic): 4096-byte blocks (matches the runtime verity block size), UUID + epoch.
-mkfs.erofs -b 4096 -U "$ROOTFS_UUID" -T "$SOURCE_DATE_EPOCH" \
-    "$work/rootfs.erofs" "$work/root" >/dev/null
+#    Four rootfs shapes; the tar-on-stdin form keeps docker out of this script (see the `docker
+#    export` example in --help). A tar goes straight into mkfs.erofs --tar, never extracted: each
+#    inode takes the archive's numeric uid/gid, mode, xattrs and device numbers whoever runs the
+#    builder. Extracting first loses them: busybox tar maps owners by name through this image's
+#    /etc/passwd, clears setuid, drops xattrs (file capabilities), and unprivileged it also drops
+#    ownership and device nodes. A directory is the caller's tree, as it is on disk. The loader
+#    execs /init, so a bare binary lands there, root-owned.
+erofs() { mkfs.erofs -b 4096 -U "$ROOTFS_UUID" -T "$SOURCE_DATE_EPOCH" "$@" >/dev/null; }
+# A tar's root directory: `docker export` has no ./ entry, and mkfs.erofs --tar then makes / 0777.
+# So the stream is prefixed with one ustar header for ./ (directory, 0755, 0:0; no end-of-archive
+# blocks, so the archive follows). An archive with its own ./ entry overrides it (it comes later).
+nul() { head -c "$1" /dev/zero; }
+root_entry() {
+    printf './';          nul 98                              # name
+    printf '0000755';     nul 1                               # mode
+    printf '0000000';     nul 1                               # uid
+    printf '0000000';     nul 1                               # gid
+    printf '00000000000'; nul 1                               # size
+    printf '00000000000'; nul 1                               # mtime
+    printf '011152';      nul 1; printf ' '                   # chksum: the header's byte sum
+    printf '5';           nul 100                             # typeflag (dir), linkname
+    printf 'ustar';       nul 1; printf '00'                  # magic, version
+    printf 'root';        nul 28                              # uname
+    printf 'root';        nul 28                              # gname
+    printf '0000000';     nul 1                               # devmajor
+    printf '0000000';     nul 1                               # devminor
+    nul 167                                                   # prefix, padding to 512
+}
+if [ "$SRC_ROOTFS" = "-" ]; then
+    { root_entry; cat; } | erofs --tar=f "$work/rootfs.erofs"                 # tar stream on stdin
+elif [ -d "$SRC_ROOTFS" ]; then
+    erofs "$work/rootfs.erofs" "$SRC_ROOTFS"                                  # directory, verbatim
+elif tar -tf "$SRC_ROOTFS" >/dev/null 2>&1; then
+    { root_entry; cat "$SRC_ROOTFS"; } | erofs --tar=f "$work/rootfs.erofs"   # a tar archive file
+else
+    mkdir "$work/root"
+    install -m 0755 "$SRC_ROOTFS" "$work/root/init"       # single executable -> /init
+    erofs --all-root "$work/rootfs.erofs" "$work/root"
+fi
 
 E="$(stat -c %s "$work/rootfs.erofs")"
 [ $((E % 4096)) -eq 0 ] || { echo "erofs size $E is not 4096-aligned" >&2; exit 1; }

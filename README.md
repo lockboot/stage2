@@ -91,8 +91,33 @@ by default. Serve the resulting `stage2` as your payload; stage0/stage1 admit it
 | **Data** | `/data`: dm-crypt `aes-xts-plain64` (AES-256-XTS) | Confidential (confidentiality-only): at-rest tamper garbles rather than being cryptographically detected — media integrity is left to the storage layer (EBS et al.) |
 | **Keys** | TPM-derived under a `PolicyPCR` session over a curated PCR set | No LUKS/header; drift in bound PCRs (code/config/firmware) ⇒ superblock decrypts to garbage ⇒ re-initialized (fail-closed) |
 
-See [`PCR-BINDING.md`](PCR-BINDING.md) for the bound PCR set, the {5,10} exclusions, and the IMA
+See [`PCR-BINDING.md`](PCR-BINDING.md) for the bound PCR set, the PCR10 exclusion, and the IMA
 analysis.
+
+### When `/data` is wiped
+
+`/data` survives reboots, not changes. Its key is derived from the TPM's per-instance storage seed
+under a `PolicyPCR` session over **every PCR except 10**, PCR15 included, and nothing else is
+stored: no header, no escrowed copy. When any bound value differs from the boot that created
+`/data`, the derived key differs, the ext4 superblock decrypts to garbage, and the loader formats
+an empty `/data` (it logs `data_reinit=true`). It never fails over to the old contents. So `/data`
+is wiped by:
+
+| Change | Why |
+|---|---|
+| A new workload: any byte of the packed stage2 (image or loader) | PCR14 |
+| Any byte of the config document stage2 receives on stdin | PCR15 |
+| A new stage0 or stage1 (UKI) | PCR4, PCR7, PCR9, PCR11, ... |
+| Growing the volume | PCR5 (GPT): the loader extends p3 to fill the disk and reboots, then derives |
+| The platform's firmware or its boot configuration, which the cloud provider can change | PCR0-PCR2 (and PCR1 on EC2 names the root EBS volume) |
+| Another instance, or the disk attached to one | The key comes from that instance's TPM |
+
+Not wiped: a reboot with nothing changed, and the first boot's own GPT rewrite (it happens before
+the key is derived, so nothing written to `/data` is lost).
+
+Treat `/data` as confidential state that outlives reboots of one unchanged deployment, not as
+durable storage: an upgrade of any layer starts it empty. Keep anything that must survive an
+upgrade off the instance, or migrate it out before upgrading.
 
 ### Building & testing
 

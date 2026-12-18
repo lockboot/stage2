@@ -24,6 +24,11 @@ jobs:
       - name: CI (fmt-check + check + clippy + test)
         run: make ci
 
+      # The erofs-builder keeps a container rootfs's metadata: packs a fixture tar as several
+      # users and checks ownership, modes, xattrs and device nodes (tools/test-erofs-builder/).
+      - name: erofs-builder metadata test
+        run: make test-erofs-builder
+
   # ---- Build + pack the loader for both arches ------------------------------
   build:
     name: build-${{ matrix.arch }}
