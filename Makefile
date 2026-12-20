@@ -149,7 +149,8 @@ pack-%: docker-build-base docker-build-erofs
 # Packs a fixture tar (tools/test-erofs-builder/mk-fixture.py) through the builder as root, as the
 # calling user and as an unrelated uid, on stdin and as a file; every payload must be byte-identical
 # and its rootfs.erofs must carry the tar's metadata (check.sh, run in the builder image). A single
-# binary packed as two uids must also come out identical.
+# binary packed as two uids must also come out identical. A --detached image (check-detached.sh)
+# must verify against its image.json and carry the same metadata.
 EROFS_TEST := build/test-erofs-builder
 EROFS_PACK  = $(DOCKER_RUN) -i $(1) $(EROFS_IMAGE)
 .PHONY: test-erofs-builder
@@ -171,6 +172,13 @@ test-erofs-builder: docker-build-base docker-build-erofs
 	cmp $(EROFS_TEST)/stdin-root.zip $(EROFS_TEST)/stdin-4321.zip
 	cmp $(EROFS_TEST)/stdin-root.zip $(EROFS_TEST)/file-user.zip
 	cmp $(EROFS_TEST)/binary-user.zip $(EROFS_TEST)/binary-4321.zip
+	@# --detached: to a directory as the user, as a tar on stdout as root; same image either way.
+	rm -rf $(EROFS_TEST)/detached-user $(EROFS_TEST)/detached-root && mkdir -p $(EROFS_TEST)/detached-root
+	$(call EROFS_PACK,$(DOCKER_SAMEUSER)) --detached - $(EROFS_TEST)/detached-user < $(EROFS_TEST)/fixture.tar
+	$(call EROFS_PACK,) --detached - - < $(EROFS_TEST)/fixture.tar | tar -x -C $(EROFS_TEST)/detached-root
+	cmp $(EROFS_TEST)/detached-user/rootfs.img $(EROFS_TEST)/detached-root/rootfs.img
+	cmp $(EROFS_TEST)/detached-user/image.json $(EROFS_TEST)/detached-root/image.json
+	$(DOCKER_RUN) --entrypoint /bin/sh $(EROFS_IMAGE) tools/test-erofs-builder/check-detached.sh $(EROFS_TEST)/detached-user 0 0 0755
 	@echo "test-erofs-builder: PASS"
 
 clean:

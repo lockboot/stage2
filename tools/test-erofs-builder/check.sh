@@ -3,11 +3,15 @@
 # lockboot:erofs-builder, which carries dump.erofs). Prints one line per inode and FAILs on any
 # difference; exit 0 only if every inode matches.
 #
-# usage: check.sh <payload.zip> <root uid> <root gid> <root mode>   (the expected / directory)
+# usage: check.sh <payload.zip | rootfs.erofs> <root uid> <root gid> <root mode>
+#        (the expected / directory; a .erofs is checked as is, e.g. a detached image's erofs region)
 set -eu
 zip="$1"
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-unzip -q -o "$zip" rootfs.erofs -d "$t"
+case "$zip" in
+    *.erofs) cp "$zip" "$t/rootfs.erofs" ;;
+    *) unzip -q -o "$zip" rootfs.erofs -d "$t" ;;
+esac
 img="$t/rootfs.erofs"
 meta=$(od -An -tu4 -j $((1024 + 0x28)) -N4 "$img" | tr -d ' ')     # superblock meta_blkaddr
 

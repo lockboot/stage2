@@ -10,6 +10,8 @@ libc = { workspace = true }
 # GPT partition table read/grow/create (pure Rust).
 gpt = { workspace = true }
 uuid = { workspace = true }
+# gzip for the detached image's embedded ext4 base (pure Rust, miniz_oxide).
+flate2 = { workspace = true }
 # dm-crypt / dm-verity are driven by raw device-mapper ioctls (see dm.rs) rather than
 # the `devicemapper` crate, which links the C libdevmapper via pkg-config and breaks
 # static-musl — matching vaportpm's zero-C-dependency TPM approach.

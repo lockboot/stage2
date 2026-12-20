@@ -11,6 +11,12 @@
 # ready-to-run packed stage2 (what `make pack` produces) instead of a bare zip. The released image
 # bakes in the release's loaders for both arches; --arch <x86_64|aarch64> selects one of those.
 #
+# With --detached there is no zip and no loader: the output is a runtime image the bare loader
+# streams onto p2 itself (see bootstrap's image.rs), plus the table that pins it:
+#   rootfs.img     erofs ++ gzipped ext4 base (padded to 4096) ++ dm-verity hash tree over both
+#   image.json     { root_hash, salt, data_blocks, base_block, base_len } -- the `_image.<arch>`
+#                  config entry, less its url.
+#
 # Reproducible: with default knobs the output is byte-identical across builds (fixed UUID + salt,
 # SOURCE_DATE_EPOCH, no lazy init, fixed mtimes + `zip -X`). Byte-verified CI==local.
 set -eu
@@ -19,11 +25,13 @@ usage() {
     cat <<'EOF'
 mkruntime.sh -- forge the deterministic stage2 payload (runs in lockboot:erofs-builder).
 
-Usage: mkruntime.sh [--arch <x86_64|aarch64> | --bootstrap <elf>] <rootfs> <out>
+Usage: mkruntime.sh [--arch <x86_64|aarch64> | --bootstrap <elf> | --detached] <rootfs> <out>
 
   --arch <arch>       prepend the loader for <arch> baked into this image (the released
                       stage2-loader-<arch>), so <out> is a ready-to-run packed stage2.
   --bootstrap <elf>   prepend this loader ELF instead (e.g. a local build), same result.
+  --detached          no zip, no loader: write rootfs.img + image.json for the bare loader to
+                      fetch (<out> is a directory, or `-` for a tar of the two on stdout).
   <rootfs>   one of:
                -            read a tar stream on stdin (a container rootfs)
                <file.tar>   a tar archive of a container rootfs
@@ -44,14 +52,20 @@ Examples:
   # a ready-to-run aarch64 stage2 from a Docker image, using the baked-in loader:
   docker export "$(docker create --rm myimage)" | \
       mkruntime.sh --arch aarch64 - stage2
+
+  # a detached runtime image for the bare loader, as a tar on stdout:
+  docker export "$(docker create --rm myimage)" | \
+      mkruntime.sh --detached - - | tar -x -C out/
 EOF
 }
 
 LOADER_DIR=/usr/local/share/lockboot
 BOOTSTRAP=""
 ARCH=""
+DETACHED=0
 while [ $# -gt 0 ]; do
     case "$1" in
+        --detached) DETACHED=1; shift ;;
         --bootstrap) BOOTSTRAP="${2:?--bootstrap needs an <elf> path}"; shift 2 ;;
         --bootstrap=*) BOOTSTRAP="${1#*=}"; shift ;;
         --arch) ARCH="${2:?--arch needs x86_64 or aarch64}"; shift 2 ;;
@@ -70,6 +84,10 @@ if [ -n "$ARCH" ]; then
         *) echo "--arch: expected x86_64 or aarch64, got: $ARCH" >&2; exit 2 ;;
     esac
     [ -f "$BOOTSTRAP" ] || { echo "--arch: no baked loader at $BOOTSTRAP (dev image? use --bootstrap)" >&2; exit 1; }
+fi
+
+if [ "$DETACHED" = 1 ] && [ -n "$BOOTSTRAP" ]; then
+    echo "--detached takes no loader (--arch/--bootstrap)" >&2; exit 2
 fi
 
 SRC_ROOTFS="${1:?missing <rootfs>; see 'mkruntime.sh --help'}"
@@ -129,25 +147,66 @@ E="$(stat -c %s "$work/rootfs.erofs")"
 [ $((E % 4096)) -eq 0 ] || { echo "erofs size $E is not 4096-aligned" >&2; exit 1; }
 DATA_BLOCKS=$((E / 4096))
 
+# Empty journaled ext4 base for p3. Grown online at runtime via EXT4_IOC_RESIZE_FS to fill p3.
+# meta_bg: each ~8 GiB meta-block-group carries its own group descriptors (no central reserved
+# GDT), so online growth is unbounded -- volume sizes are unknown. Fully written (no lazy init) +
+# fixed UUID/hash_seed for determinism. Modern mke2fs disables periodic fsck by default (relied
+# on; no fsck ships).
+mkbase() {
+    mkfs.ext4 -q -F -b 4096 -m 0 \
+        -O has_journal,extents,metadata_csum,64bit,meta_bg,^resize_inode \
+        -U "$ROOTFS_UUID" \
+        -E "hash_seed=$ROOTFS_UUID,lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0" \
+        "$1" "$((DATA_SIZE_MB * 256))"
+}
+
+# Hash tree over the first <blocks> blocks of <img>, appended at the data end. --no-superblock =>
+# the tree starts exactly there, so the runtime table's hash_start_block == data blocks.
+verity() {
+    veritysetup format "$1" "$1" \
+        --no-superblock --hash-offset="$(($2 * 4096))" \
+        --data-block-size=4096 --hash-block-size=4096 --data-blocks="$2" \
+        --hash=sha256 --salt="$VERITY_SALT" --format=1 \
+        | awk '/Root hash/ {print $NF}'
+}
+
+if [ "$DETACHED" = 1 ]; then
+    # erofs ++ gzipped ext4 base (zero-padded to a block): one verity-covered data region, so the
+    # one root hash pins both. busybox gzip on stdin stores no name and mtime 0: deterministic.
+    mkbase "$work/data-base.img"
+    gzip -9 < "$work/data-base.img" > "$work/base.gz"
+    BASE_LEN="$(stat -c %s "$work/base.gz")"
+    BASE_BLOCKS=$(( (BASE_LEN + 4095) / 4096 ))
+    mkdir "$work/detached"
+    cp "$work/rootfs.erofs" "$work/detached/rootfs.img"
+    cat "$work/base.gz" >> "$work/detached/rootfs.img"
+    PAD=$(( BASE_BLOCKS * 4096 - BASE_LEN ))
+    [ "$PAD" -eq 0 ] || nul "$PAD" >> "$work/detached/rootfs.img"
+    IMG_BLOCKS=$(( DATA_BLOCKS + BASE_BLOCKS ))
+    ROOT_HASH="$(verity "$work/detached/rootfs.img" "$IMG_BLOCKS")"
+    [ -n "$ROOT_HASH" ] || { echo "veritysetup produced no root hash" >&2; exit 1; }
+    printf '{"root_hash":"%s","salt":"%s","data_blocks":%s,"base_block":%s,"base_len":%s}\n' \
+        "$ROOT_HASH" "$VERITY_SALT" "$IMG_BLOCKS" "$DATA_BLOCKS" "$BASE_LEN" \
+        > "$work/detached/image.json"
+    touch -d "@$SOURCE_DATE_EPOCH" "$work/detached/rootfs.img" "$work/detached/image.json"
+    if [ "$OUT" = "-" ]; then
+        tar -cf - -C "$work/detached" rootfs.img image.json
+    else
+        mkdir -p "$OUT"
+        cp "$work/detached/rootfs.img" "$work/detached/image.json" "$OUT/"
+    fi
+    SIZE="$(stat -c %s "$work/detached/rootfs.img")"
+    echo "rootfs.img=${SIZE}B (erofs=${E}B base.gz=${BASE_LEN}B data_blocks=$IMG_BLOCKS) root=$ROOT_HASH" >&2
+    exit 0
+fi
+
 # 2) dm-verity hash tree appended at offset E. --no-superblock => the tree starts exactly at E,
 #    so no offset fixup is needed when the runtime loads the table manually.
-ROOT_HASH="$(veritysetup format "$work/rootfs.erofs" "$work/rootfs.erofs" \
-    --no-superblock --hash-offset="$E" \
-    --data-block-size=4096 --hash-block-size=4096 --data-blocks="$DATA_BLOCKS" \
-    --hash=sha256 --salt="$VERITY_SALT" --format=1 \
-    | awk '/Root hash/ {print $NF}')"
+ROOT_HASH="$(verity "$work/rootfs.erofs" "$DATA_BLOCKS")"
 [ -n "$ROOT_HASH" ] || { echo "veritysetup produced no root hash" >&2; exit 1; }
 
-# 3) Empty journaled ext4 base for p3. Grown online at runtime via EXT4_IOC_RESIZE_FS to fill p3.
-#    meta_bg: each ~8 GiB meta-block-group carries its own group descriptors (no central reserved
-#    GDT), so online growth is unbounded -- volume sizes are unknown. Fully written (no lazy init) +
-#    fixed UUID/hash_seed for determinism. Modern mke2fs disables periodic fsck by default (relied
-#    on; no fsck ships).
-mkfs.ext4 -q -F -b 4096 -m 0 \
-    -O has_journal,extents,metadata_csum,64bit,meta_bg,^resize_inode \
-    -U "$ROOTFS_UUID" \
-    -E "hash_seed=$ROOTFS_UUID,lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0" \
-    "$work/data-base.img" "$((DATA_SIZE_MB * 256))"
+# 3) The ext4 base for p3 (see mkbase).
+mkbase "$work/data-base.img"
 
 printf '{"root_hash":"%s","salt":"%s","data_blocks":%s}\n' \
     "$ROOT_HASH" "$VERITY_SALT" "$DATA_BLOCKS" > "$work/verity.json"

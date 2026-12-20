@@ -9,7 +9,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
-use vaportpm_attest::{DeriveOps, PcrOps, Tpm, TpmAlg};
+use vaportpm_attest::{DeriveOps, PcrOps, Tpm};
 
 // The TPM device path (/dev/tpmrm0) lives in vaportpm's `Tpm::open()`.
 
@@ -27,11 +27,26 @@ pub fn config_digest(doc: &[u8]) -> [u8; 32] {
 
 /// Extend PCR15 with the config digest. **Must run before [`derive_data_key`]** so the derived key
 /// is bound to this config — a different config yields a different PCR15, hence a different key,
-/// hence a fresh (empty) `/data`. Also surfaces the config in any attestation quote.
+/// hence a fresh (empty) `/data`. Also surfaces the config in any attestation quote. Extended into
+/// every allocated bank (each hashes the digest with its own algorithm), the same way stage1
+/// extends PCR14: Nitro attests the SHA-384 bank, so a SHA-256-only extend would be invisible there.
 pub fn extend_config_pcr(digest: &[u8; 32]) -> Result<()> {
     let mut tpm = Tpm::open().context("open TPM resource manager")?;
-    tpm.pcr_extend_bank(CONFIG_PCR, TpmAlg::Sha256, digest)
+    tpm.pcr_extend(CONFIG_PCR, digest)
         .context("extend PCR15 with config digest")
+}
+
+/// The code PCR: stage1 extends it with the loader's hash. In detached mode the runtime image is
+/// not part of the loader, so the loader extends it again with the image's measurement.
+const CODE_PCR: u8 = 14;
+
+/// Extend PCR14 with a detached runtime image's measurement (its pinned verity table). **Must run
+/// before the image is used and before [`derive_data_key`]**, so attestation and the data key both
+/// cover the image. Extended into every allocated bank, the same way stage1 extends PCR14.
+pub fn extend_code_pcr(digest: &[u8; 32]) -> Result<()> {
+    let mut tpm = Tpm::open().context("open TPM resource manager")?;
+    tpm.pcr_extend(CODE_PCR, digest)
+        .context("extend PCR14 with the runtime image measurement")
 }
 
 /// PCRs the data key is bound to: **every PCR except PCR10** — bind broadly by default
