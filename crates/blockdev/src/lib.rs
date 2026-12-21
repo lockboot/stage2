@@ -322,63 +322,80 @@ fn align_up(x: u64, a: u64) -> u64 {
 
 // ---- Runtime partition (p2): erofs + dm-verity ----
 
-/// The build-time-forged runtime image and the dm-verity parameters that pin it, all
-/// embedded in `bootstrap` (so the root hash rides into PCR 14 as bytes of the binary).
-/// `blob` is the erofs image immediately followed by its dm-verity hash tree, flushed to
-/// p2 verbatim; the hash tree therefore starts at block `data_blocks` (offset = image size).
-pub struct RuntimeImage<'a> {
-    pub blob: &'a [u8],
+/// The dm-verity parameters that pin the runtime image on p2: the image's data blocks are
+/// immediately followed by its hash tree, so the tree starts at block `data_blocks`. The image
+/// reaches p2 either from the loader's appended payload (measured as bytes of the loader) or, in
+/// detached mode, from the network (the table is then measured into PCR 14 before use).
+pub struct VerityTable<'a> {
     /// hex SHA-256 dm-verity root hash.
     pub root_hash: &'a str,
     /// hex dm-verity salt (fixed at build so the root hash is deterministic).
     pub salt: &'a str,
-    /// number of 4096-byte erofs data blocks (also the hash-tree start block).
+    /// number of 4096-byte data blocks (also the hash-tree start block).
     pub data_blocks: u64,
 }
 
 const VERITY_NAME: &str = "runtime";
+/// The verified view of p2 while the runtime is up (`/dev/mapper/<VERITY_NAME>`).
+pub const RUNTIME_MAPPER: &str = "/dev/mapper/runtime";
 const VERITY_BLOCK: u64 = 4096;
 const SECTORS_PER_BLOCK: u64 = VERITY_BLOCK / 512; // 8
-/// erofs superblock: little-endian magic 0xE0F5E1E2 at byte offset 1024.
-const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
-const EROFS_SB_OFFSET: u64 = 1024;
 
-/// Bring the runtime partition up read-only at `mountpoint`, flushing the embedded image
-/// to p2 only if what's already there doesn't verify. dm-verity is its own comparator:
-/// creating the mapping always succeeds (verity validates lazily, on read), so we probe by
-/// reading the erofs superblock through the mapper — a clean read means p2 already holds
-/// exactly this image (warm, no write); an EIO (empty/stale/torn) triggers a flush and
-/// retry. Self-healing and idempotent. Returns `true` if it (re)flushed the image.
-pub fn verity_mount(part: &Path, img: &RuntimeImage, mountpoint: &str) -> Result<bool> {
-    if verity_try_mount(part, img, mountpoint)? {
-        return Ok(false); // warm: p2 already holds this image
-    }
-    // Empty/stale/torn -> lay down the embedded blob and try once more.
-    flush_image(part, img.blob)?;
-    if !verity_try_mount(part, img, mountpoint)? {
-        bail!("runtime image fails dm-verity even after flushing (corrupt embed or short p2?)");
-    }
-    Ok(true) // cold / upgrade
+/// Bring the runtime partition up read-only at `mountpoint`. Every boot reads the whole image
+/// through dm-verity first; if any block fails (empty, stale, half-written or corrupted p2),
+/// `fill(p2)` lays the image down again and the whole image is checked once more. One fill at
+/// most: an image that still fails is an error, never a retry. dm-verity stays in place after the
+/// mount, since the disk can change underneath us. Returns `true` if it (re)filled p2.
+pub fn verity_mount(
+    part: &Path,
+    table: &VerityTable,
+    mountpoint: &str,
+    fill: &dyn Fn(&Path) -> Result<()>,
+) -> Result<bool> {
+    let (mapper, filled) = match verity_verified(part, table)? {
+        Some(mapper) => (mapper, false),
+        None => {
+            fill(part)?;
+            let mapper = verity_verified(part, table)?
+                .context("runtime image fails dm-verity even after filling p2")?;
+            (mapper, true)
+        }
+    };
+    mount_fs(&mapper, mountpoint, "erofs", libc::MS_RDONLY, None)?;
+    Ok(filled)
 }
 
-/// Map dm-verity over `part` and, if block 0 verifies as erofs, mount it read-only.
-/// On a verity mismatch the probe read returns EIO; we tear the mapping down and report
-/// `false` so the caller can flush.
-fn verity_try_mount(part: &Path, img: &RuntimeImage, mountpoint: &str) -> Result<bool> {
-    let mapper = verity_open(VERITY_NAME, part, img)?;
-    if probe_erofs(&mapper)? {
-        mount_fs(&mapper, mountpoint, "erofs", libc::MS_RDONLY, None)?;
-        Ok(true)
-    } else {
-        dm::remove(VERITY_NAME)?;
-        Ok(false)
+/// Blocks in a dm-verity (format 1, sha256, 4096-byte blocks) hash tree over `data_blocks`: each
+/// level holds one 32-byte digest per block of the level below, up to a single top block.
+pub fn hash_tree_blocks(data_blocks: u64) -> u64 {
+    const PER_BLOCK: u64 = VERITY_BLOCK / 32;
+    let mut total = 0;
+    let mut level = data_blocks;
+    loop {
+        level = level.div_ceil(PER_BLOCK);
+        total += level;
+        if level <= 1 {
+            return total;
+        }
     }
+}
+
+/// Map dm-verity over `part` and read it end to end. If every block verifies, return the mapping,
+/// left up so the blocks just read stay cached for the mount; otherwise tear it down and return
+/// `None`.
+fn verity_verified(part: &Path, table: &VerityTable) -> Result<Option<PathBuf>> {
+    let mapper = verity_open(VERITY_NAME, part, table)?;
+    if reads_clean(&mapper)? {
+        return Ok(Some(mapper));
+    }
+    dm::remove(VERITY_NAME)?;
+    Ok(None)
 }
 
 /// Create a dm-verity mapping named `name` over `part` (data blocks and hash tree share the
 /// one device) and return its `/dev/mapper/<name>` node. Creation never validates content;
 /// a wrong/empty hash tree only surfaces as EIO on the first data read.
-fn verity_open(name: &str, part: &Path, img: &RuntimeImage) -> Result<PathBuf> {
+fn verity_open(name: &str, part: &Path, img: &VerityTable) -> Result<PathBuf> {
     let dev = part.to_str().context("device path not UTF-8")?;
     // <version> <data_dev> <hash_dev> <data_bs> <hash_bs> <data_blocks> <hash_start> <alg> <root> <salt>
     let params = format!(
@@ -396,22 +413,24 @@ fn verity_open(name: &str, part: &Path, img: &RuntimeImage) -> Result<PathBuf> {
     )
 }
 
-/// Read the erofs magic through `dev`; a dm-verity failure on the underlying block reads as
-/// EIO, which we translate to "does not verify" (⇒ flush) rather than a hard error.
-fn probe_erofs(dev: &Path) -> Result<bool> {
+/// Read `dev` to the end. dm-verity reports a block that doesn't match as EIO, which is `false`
+/// (the image needs filling); any other error is a hard error.
+fn reads_clean(dev: &Path) -> Result<bool> {
     let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    f.seek(SeekFrom::Start(EROFS_SB_OFFSET))?;
-    let mut b = [0u8; 4];
-    match f.read_exact(&mut b) {
-        Ok(()) => Ok(u32::from_le_bytes(b) == EROFS_MAGIC),
-        Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("probe erofs superblock on {}", dev.display())),
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("read {}", dev.display())),
+        }
     }
 }
 
 /// Write raw `blob` to the start of block device `dev` (+ fsync). Used for the erofs runtime
-/// image (p2), which is embedded raw (already erofs-compressed).
-fn flush_image(dev: &Path, blob: &[u8]) -> Result<()> {
+/// image (p2), which is embedded raw (already erofs-compressed), and the ext4 base.
+pub fn flush_image(dev: &Path, blob: &[u8]) -> Result<()> {
     let capacity = block_device_sectors(dev)? * 512;
     if blob.len() as u64 > capacity {
         bail!(
@@ -431,6 +450,24 @@ fn flush_image(dev: &Path, blob: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Inflate the gzip stream of `len` bytes at byte `offset` of `src` onto the start of `dst`
+/// (+ fsync), streaming: the detached image carries the ext4 base gzipped inside its
+/// verity-covered region, read back through [`RUNTIME_MAPPER`].
+pub fn flush_gzip(src: &Path, offset: u64, len: u64, dst: &Path) -> Result<()> {
+    let mut f = File::open(src).with_context(|| format!("open {}", src.display()))?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut gz = flate2::read::GzDecoder::new(f.take(len));
+    let mut out = OpenOptions::new()
+        .write(true)
+        .open(dst)
+        .with_context(|| format!("open {} to flush image", dst.display()))?;
+    std::io::copy(&mut gz, &mut out)
+        .with_context(|| format!("inflate {} onto {}", src.display(), dst.display()))?;
+    out.sync_all()
+        .with_context(|| format!("flush image to {}", dst.display()))?;
+    Ok(())
+}
+
 // ---- Data partition (p3): dm-crypt (aes-xts-plain64) + ext4 ----
 
 const CRYPT_NAME: &str = "data"; // /dev/mapper/data (the encrypted device ext4 lives on)
@@ -443,7 +480,8 @@ const EXT4_IOC_RESIZE_FS: libc::c_ulong = 0x4008_6610;
 
 /// Bring up the encrypted data partition (dm-crypt `aes-xts-plain64`, confidentiality-only) at
 /// `mountpoint` and mount its ext4, grown to fill p3. **Cold** (fresh device, or the key drifted so
-/// the ext4 superblock decrypts to garbage): flush the baked ext4 base, then mount. **Warm:** the
+/// the ext4 superblock decrypts to garbage): `write_base(mapper)` lays down the baked ext4 base,
+/// then mount. **Warm:** the
 /// superblock decrypts cleanly → mount + grow. Returns whether it reinitialized.
 ///
 /// XTS is confidentiality-only: there is no per-sector authentication tag, so a never-written sector
@@ -456,7 +494,7 @@ const EXT4_IOC_RESIZE_FS: libc::c_ulong = 0x4008_6610;
 pub fn crypt_mount_or_mkfs(
     part: &Path,
     key: &[u8; 64],
-    base_image: &[u8],
+    write_base: &dyn Fn(&Path) -> Result<()>,
     mountpoint: &str,
 ) -> Result<bool> {
     let mapper = crypt_xts_open(part, key)?;
@@ -464,7 +502,7 @@ pub fn crypt_mount_or_mkfs(
     // Cold if the ext4 superblock doesn't decrypt to a valid magic (fresh device or drifted key).
     let reinit = !probe_ext4(&mapper)?;
     if reinit {
-        flush_image(&mapper, base_image)?; // lay down the baked ext4 base
+        write_base(&mapper)?; // lay down the baked ext4 base
     }
     // errors=remount-ro: contain damage; the next boot re-derives and decides mount-vs-reinit.
     mount_fs(&mapper, mountpoint, "ext4", 0, Some("errors=remount-ro"))?;

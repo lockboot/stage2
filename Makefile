@@ -124,7 +124,11 @@ build-x86_64 build-aarch64: build-%:
 # zip. INIT_PAYLOAD names the /init binary baked into the test rootfs.erofs (a docker->erofs rootfs
 # dir plugs in here for real deploys). Builds loader + /init, forges payload.zip in the erofs-builder
 # (mkfs.erofs + veritysetup + mkfs.ext4), then `cat`s + `zip -A`s them into build/<arch>/pack/stage2.
+# DETACHED=1 leaves the loader bare: build/<arch>/pack/stage2 is the loader ELF alone, next to the
+# rootfs.img + image.json it fetches (mkruntime.sh --detached).
 INIT_PAYLOAD ?= pivot-init
+DETACHED     ?=
+CORRUPT      ?=
 
 pack:
 	@echo "needs an arch suffix, e.g. 'make pack-x86_64'." >&2; exit 2
@@ -140,16 +144,18 @@ pack-%: docker-build-base docker-build-erofs
 	$(DOCKER_RUN) $(DOCKER_SAMEUSER) \
 		-e SOURCE_DATE_EPOCH -e DATA_SIZE_MB -e ROOTFS_UUID -e VERITY_SALT \
 		$(EROFS_IMAGE) \
-			--bootstrap "target/$*-unknown-linux-musl/release/bootstrap" \
+			$(if $(DETACHED),--detached,--bootstrap "target/$*-unknown-linux-musl/release/bootstrap") \
 			"target/$*-unknown-linux-musl/release/examples/$(INIT_PAYLOAD)" \
-			"build/$*/pack/stage2"
+			"build/$*/pack$(if $(DETACHED),,/stage2)"
+	$(if $(DETACHED),cp "target/$*-unknown-linux-musl/release/bootstrap" "build/$*/pack/stage2")
 	@echo "packed stage2 ($(INIT_PAYLOAD)): $$(stat -c%s build/$*/pack/stage2) bytes"
 
 # ---- erofs-builder: does a packed rootfs keep the container's metadata? ----
 # Packs a fixture tar (tools/test-erofs-builder/mk-fixture.py) through the builder as root, as the
 # calling user and as an unrelated uid, on stdin and as a file; every payload must be byte-identical
 # and its rootfs.erofs must carry the tar's metadata (check.sh, run in the builder image). A single
-# binary packed as two uids must also come out identical.
+# binary packed as two uids must also come out identical. A --detached image (check-detached.sh)
+# must verify against its image.json and carry the same metadata.
 EROFS_TEST := build/test-erofs-builder
 EROFS_PACK  = $(DOCKER_RUN) -i $(1) $(EROFS_IMAGE)
 .PHONY: test-erofs-builder
@@ -171,6 +177,13 @@ test-erofs-builder: docker-build-base docker-build-erofs
 	cmp $(EROFS_TEST)/stdin-root.zip $(EROFS_TEST)/stdin-4321.zip
 	cmp $(EROFS_TEST)/stdin-root.zip $(EROFS_TEST)/file-user.zip
 	cmp $(EROFS_TEST)/binary-user.zip $(EROFS_TEST)/binary-4321.zip
+	@# --detached: to a directory as the user, as a tar on stdout as root; same image either way.
+	rm -rf $(EROFS_TEST)/detached-user $(EROFS_TEST)/detached-root && mkdir -p $(EROFS_TEST)/detached-root
+	$(call EROFS_PACK,$(DOCKER_SAMEUSER)) --detached - $(EROFS_TEST)/detached-user < $(EROFS_TEST)/fixture.tar
+	$(call EROFS_PACK,) --detached - - < $(EROFS_TEST)/fixture.tar | tar -x -C $(EROFS_TEST)/detached-root
+	cmp $(EROFS_TEST)/detached-user/rootfs.img $(EROFS_TEST)/detached-root/rootfs.img
+	cmp $(EROFS_TEST)/detached-user/image.json $(EROFS_TEST)/detached-root/image.json
+	$(DOCKER_RUN) --entrypoint /bin/sh $(EROFS_IMAGE) tools/test-erofs-builder/check-detached.sh $(EROFS_TEST)/detached-user 0 0 0755
 	@echo "test-erofs-builder: PASS"
 
 clean:
@@ -189,7 +202,9 @@ PERSIST_GROW     ?= 268435456   # bytes to grow the boot.disk copy (room for p2 
 # ---- Full loader test: verity erofs root under an ephemeral overlay + encrypted /data + pivot ----
 # `pack`s the loader + a pivot-init /init into a stage2 (loader ELF + appended payload.zip), then
 # boots it on a GROWN disk. pivot-init verifies config passthrough + attestations + /data
-# persistence + overlay-root ephemerality across an in-guest reboot.
+# persistence + overlay-root ephemerality across an in-guest reboot. DETACHED=1 serves the bare
+# loader and the runtime image separately, the image pinned by _image.<arch> in the user-data.
+# CORRUPT=1 has pivot-init damage the image on p2 before it reboots; the loader must refill it.
 .PHONY: test-pivot
 test-pivot:
 	@echo "needs an arch suffix, e.g. 'make test-pivot-x86_64'." >&2; exit 2
@@ -206,8 +221,13 @@ test-pivot-%: pack-%
 	echo "grown boot.disk -> $$(stat -c%s "$$D/boot.disk") bytes"; \
 	UKI_SHA=$$(sha256sum "$$D/linux.efi" | cut -d' ' -f1); \
 	S2_SHA=$$(sha256sum "$$D/stage2" | cut -d' ' -f1); \
-	printf '{\n  "container": { "image": "docker.io/library/busybox@sha256:%064d" },\n  "_stage1": { "%s": { "payload": { "url": "%s/linux.efi", "sha256": "%s" } } },\n  "_stage2": { "%s": { "payload": { "url": "%s/stage2", "sha256": "%s" } } }\n}\n' \
-		0 "$*" "$$H" "$$UKI_SHA" "$*" "$$H" "$$S2_SHA" > "$$D/user-data.json"; \
+	IMG=""; if [ -n "$(DETACHED)" ]; then \
+		cp "build/$*/pack/rootfs.img" "$$D/rootfs.img"; \
+		IMG=$$(printf '  "_image": { "%s": { "url": "%s/rootfs.img", %s },' "$*" "$$H" "$$(sed 's/^{//' "build/$*/pack/image.json")"); \
+	fi; \
+	if [ -n "$(CORRUPT)" ]; then IMG="$$IMG  \"corrupt_runtime\": true,"; fi; \
+	printf '{\n  "container": { "image": "docker.io/library/busybox@sha256:%064d" },\n%s\n  "_stage1": { "%s": { "payload": { "url": "%s/linux.efi", "sha256": "%s" } } },\n  "_stage2": { "%s": { "payload": { "url": "%s/stage2", "sha256": "%s" } } }\n}\n' \
+		0 "$$IMG" "$*" "$$H" "$$UKI_SHA" "$*" "$$H" "$$S2_SHA" > "$$D/user-data.json"; \
 	echo "user-data: UKI $$UKI_SHA  stage2(loader+$(INIT_PAYLOAD)) $$S2_SHA"; \
 	$(DOCKER_RUN) $(DOCKER_OPT_KVM) \
 		-e YES_INSIDE_DOCKER_DO_DANGEROUS_IPTABLES=1 --cap-add=NET_ADMIN --device=/dev/net/tun \
@@ -217,9 +237,14 @@ test-pivot-%: pack-%
 			$(if $(HARNESS_TIMEOUT),--timeout $(HARNESS_TIMEOUT))
 
 # ---- Self-test: stage2's part of the workspace `make selftest` (PASS/FAIL, non-zero on FAIL) ----
-# Two full-chain boots through test-pivot:
+# Four full-chain runs through test-pivot:
 #   pivot  pivot-init on the default grown disk: config + attestation + /data resize + persistence
 #          + overlay-root ephemerality across an in-guest reboot (PIVOT_TEST=PASS).
+#   detached  the same with DETACHED=1. The image must be fetched exactly once: the warm boot finds
+#          it on p2 and skips the download. Counted in the HTTP server's log, not the loader's
+#          console line, which kernel messages can split.
+#   repair  detached with CORRUPT=1: the warm boot must find the damaged block and fetch the image
+#          a second time, exactly.
 #   grow   grow-probe on a 10 GiB sparse grow: /data grows past one ext4 meta_bg (~8 GiB), fresh
 #          read/write, sparse hole reads zero (GROW_TEST=PASS). The sparse file costs no host disk;
 #          the time is guest-side resize + I/O (~30 s measured on both arches).
@@ -232,12 +257,15 @@ selftest:
 	@echo "needs an arch suffix, e.g. 'make selftest-x86_64'." >&2; exit 2
 selftest-%:
 	@fail=0; T=$(SELFTEST_TIMEOUT_$*); sum="build/$*/selftest.summary"; mkdir -p build/$*; : > "$$sum"; \
-	for m in "pivot:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init" "grow:GROW_TEST=PASS:INIT_PAYLOAD=grow-probe PERSIST_GROW=10G"; do \
+	for m in "pivot:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init" "detached:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init DETACHED=1" "repair:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init DETACHED=1 CORRUPT=1" "grow:GROW_TEST=PASS:INIT_PAYLOAD=grow-probe PERSIST_GROW=10G"; do \
 		name="$${m%%:*}"; rest="$${m#*:}"; marker="$${rest%%:*}"; vars="$${rest#*:}"; \
 		log="build/$*/selftest-$$name.log"; \
 		echo "==================== stage2 test [$$name] $$vars -> $$log"; \
 		$(MAKE) --no-print-directory test-pivot-$* $$vars HARNESS_TIMEOUT=$$T > "$$log" 2>&1 || true; \
-		if grep -q "$$marker" "$$log"; then \
+		ok=1; grep -q "$$marker" "$$log" || ok=0; \
+		case "$$name" in detached) want=1 ;; repair) want=2 ;; *) want=0 ;; esac; \
+		[ "$$(grep -c 'GET /rootfs.img ' "$$log")" = "$$want" ] || ok=0; \
+		if [ "$$ok" = 1 ]; then \
 			echo "PASS [$$name]" | tee -a "$$sum"; \
 		else \
 			echo "FAIL [$$name] (see $$log)" | tee -a "$$sum"; fail=1; \

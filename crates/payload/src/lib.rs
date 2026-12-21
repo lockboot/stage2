@@ -5,8 +5,9 @@
 //! by scanning back from EOF). stage1 sha256s the whole loader+zip into PCR 14, so the payload is
 //! measured for free and the loader itself carries no payload-specific data.
 //!
-//! We read our own image via `/proc/self/exe` (a memfd under stage1's execveat model, readable)
-//! and pull three entries out of the archive:
+//! We map our own image via `/proc/self/exe` (stage1's sealed memfd: read-only and immutable, so
+//! the mapping cannot change underneath us; no copy is made) and pull three entries out of the
+//! archive:
 //!   - `rootfs.erofs`   — erofs image ++ dm-verity hash tree (flushed to p2);
 //!   - `data-base.img`  — the empty journaled ext4 base (flushed to p3 on reinit);
 //!   - `verity.json`    — `{ root_hash, salt, data_blocks }`.
@@ -15,10 +16,15 @@
 //! trust surface small; our own `make pack` produces exactly this shape. The central-directory
 //! offset is self-located (`archive_start = eocd_pos - cd_size - cd_offset`), so it works whether
 //! or not `zip -A` rewrote the SFX prefix.
+//!
+//! A loader with nothing appended (the file ends where its ELF ends) has no payload: the detached
+//! mode, where the image comes from the config instead. [`load_self`] returns `None` for it.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 
 pub const ROOTFS_EROFS: &str = "rootfs.erofs";
 pub const DATA_BASE: &str = "data-base.img";
@@ -32,22 +38,65 @@ pub struct Verity {
     pub data_blocks: u64,
 }
 
-/// The extracted payload.
-pub struct Payload {
-    pub rootfs_erofs: Vec<u8>,
-    pub data_base: Vec<u8>,
+/// The extracted payload. Stored entries borrow the mapped image; deflated ones are inflated.
+pub struct Payload<'a> {
+    pub rootfs_erofs: Cow<'a, [u8]>,
+    pub data_base: Cow<'a, [u8]>,
     pub verity: Verity,
 }
 
-/// Read this executable's appended zip (`/proc/self/exe`) and extract the payload.
-pub fn load_self() -> Result<Payload> {
-    let image = std::fs::read("/proc/self/exe").context("read /proc/self/exe")?;
-    from_image(&image)
+/// Map this executable (`/proc/self/exe`) and extract its appended payload, or `None` when nothing
+/// is appended to the ELF (a bare loader: detached mode).
+pub fn load_self() -> Result<Option<Payload<'static>>> {
+    let image = map_self().context("map /proc/self/exe")?;
+    if elf_end(image)? >= image.len() as u64 {
+        return Ok(None);
+    }
+    from_image(image).map(Some)
+}
+
+/// Map `/proc/self/exe` read-only for the life of the process (the loader execs `/init` or powers
+/// off; it never unmaps).
+fn map_self() -> Result<&'static [u8]> {
+    let f = std::fs::File::open("/proc/self/exe")?;
+    let len = f.metadata()?.len() as usize;
+    if len == 0 {
+        bail!("/proc/self/exe is empty");
+    }
+    // SAFETY: a fresh read-only private mapping of a whole file we hold open; the backing memfd is
+    // sealed by stage1, so its contents cannot change. Leaked deliberately (process lifetime).
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            f.as_raw_fd(),
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `p` maps `len` readable bytes and is never unmapped.
+    Ok(unsafe { std::slice::from_raw_parts(p as *const u8, len) })
+}
+
+/// Where the ELF itself ends: the end of its section header table (which `strip` keeps, and which
+/// the linker places last). Anything past it is an appended payload.
+fn elf_end(image: &[u8]) -> Result<u64> {
+    if slice(image, 0, 4)? != b"\x7fELF" || slice(image, 4, 1)? != [2] {
+        bail!("/proc/self/exe is not an ELF64 image");
+    }
+    let shoff = u64::from_le_bytes(slice(image, 0x28, 8)?.try_into().unwrap());
+    let shentsize = le_u16(image, 0x3a)? as u64;
+    let shnum = le_u16(image, 0x3c)? as u64;
+    Ok(shoff + shentsize * shnum)
 }
 
 /// Parse the payload from a full loader+zip image (split out from [`load_self`] so it is testable
 /// without a real `/proc/self/exe`).
-pub fn from_image(image: &[u8]) -> Result<Payload> {
+pub fn from_image(image: &[u8]) -> Result<Payload<'_>> {
     let zip = Zip::open(image)?;
     let verity: Verity =
         serde_json::from_slice(&zip.read(VERITY_JSON)?).context("parse verity.json")?;
@@ -126,8 +175,8 @@ impl<'a> Zip<'a> {
         })
     }
 
-    /// Extract (and decompress if deflated) the named entry.
-    fn read(&self, name: &str) -> Result<Vec<u8>> {
+    /// The named entry: borrowed if stored, inflated if deflated.
+    fn read(&self, name: &str) -> Result<Cow<'a, [u8]>> {
         let e = self
             .entries
             .get(name)
@@ -145,13 +194,13 @@ impl<'a> Zip<'a> {
             e.comp_size as usize,
         )?;
         match e.method {
-            0 => Ok(data.to_vec()), // stored
+            0 => Ok(Cow::Borrowed(data)), // stored
             8 => {
                 let mut out = Vec::new();
                 flate2::read::DeflateDecoder::new(data)
                     .read_to_end(&mut out)
                     .with_context(|| format!("inflate {name:?}"))?;
-                Ok(out)
+                Ok(Cow::Owned(out))
             }
             m => bail!("unsupported zip compression method {m} for {name:?}"),
         }
@@ -271,11 +320,25 @@ mod tests {
             ],
         );
         let p = from_image(&img).expect("parse");
-        assert_eq!(p.rootfs_erofs, erofs);
-        assert_eq!(p.data_base, base);
+        assert_eq!(&*p.rootfs_erofs, &erofs[..]);
+        assert_eq!(&*p.data_base, &base[..]);
         assert_eq!(p.verity.root_hash, "abcd");
         assert_eq!(p.verity.salt, "beef");
         assert_eq!(p.verity.data_blocks, 116);
+    }
+
+    /// A bare ELF (file ends at its section header table) has nothing appended; bytes past it do.
+    #[test]
+    fn elf_end_is_the_section_header_table_end() {
+        let mut elf = vec![0u8; 0x40];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[0x28..0x30].copy_from_slice(&0x40u64.to_le_bytes()); // e_shoff
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes()); // e_shnum
+        elf.resize(0x40 + 3 * 64, 0);
+        assert_eq!(elf_end(&elf).unwrap(), elf.len() as u64);
+        assert!(elf_end(b"not an elf at all, just some bytes......").is_err());
     }
 
     #[test]

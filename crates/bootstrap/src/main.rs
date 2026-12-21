@@ -2,20 +2,25 @@
 
 //! `bootstrap` — the generic Lock.Boot stage2 **loader** (admitted, PCR-14-measured, PID 1).
 //!
-//! It carries no payload-specific data. A container image is *appended* to it as a zip
-//! ([`payload`]); stage1 measures the whole loader+zip into PCR 14. The loader brings up
+//! It carries no payload-specific data. The runtime image either rides *appended* to it as a zip
+//! ([`payload`]; stage1 measures the whole loader+zip into PCR 14), or, with nothing appended, is
+//! *detached* ([`image`]): the config pins it, the loader measures that pin into PCR 14 and streams
+//! the image straight onto p2, where dm-verity checks every read. The loader brings up
 //! TPM-sealed persistence, pivots onto the image as an immutable dm-verity'd root under an
 //! **ephemeral** tmpfs overlay, and `exec /init` — handing the workload the exact JSON config it
 //! received on stdin. "Run this Docker container under lockboot."
 //!
-//! Boot: read our appended payload → bind the config into PCR15 → derive the disk key →
-//! partition → verity-mount the erofs (overlay lower) → overlay(erofs ro + tmpfs upper) as the new
-//! root → encrypted `/data` inside it → attestation chain → `switch_root` + `exec /init`.
+//! Boot: bind the config into PCR15 → find the image (appended, or detached and measured into
+//! PCR14) → partition → derive the disk key → verity-mount the erofs (overlay lower) →
+//! overlay(erofs ro + tmpfs upper) as the new root → encrypted `/data` inside it → attestation
+//! chain → `switch_root` + `exec /init`.
 
+mod image;
 mod pivot;
 
 use anyhow::{Context, Result};
 use std::io::Read;
+use std::path::Path;
 
 const LOWER: &str = "/lower"; // verity erofs, overlay lowerdir (ro)
 const UPPERFS: &str = "/upperfs"; // tmpfs holding the overlay upper + work dirs
@@ -37,9 +42,6 @@ fn main() {
 /// The loader body. Returns only on error; on success `switch_root_exec` execs `/init` and never
 /// returns.
 fn run() -> Result<()> {
-    // Our appended payload (rootfs erofs + verity params + ext4 base), read from /proc/self/exe.
-    let payload = payload::load_self().context("load appended payload")?;
-
     // Bind the verbatim stdin config into PCR15, then rewind fd 0 so /init reads it unchanged.
     let mut cfg = Vec::new();
     std::io::stdin()
@@ -50,10 +52,22 @@ fn run() -> Result<()> {
     // SAFETY: fd 0 is a seekable memfd (stage1's model); rewind it for the downstream /init.
     unsafe { libc::lseek(0, 0, libc::SEEK_SET) };
 
+    // The runtime image: appended to us (zip mode, already measured as part of the loader), or
+    // detached (the config pins it; measure the pin into PCR14 before the image is touched).
+    let source = match payload::load_self().context("load appended payload")? {
+        Some(p) => Source::Appended(p),
+        None => {
+            let img = image::from_config(&cfg).context("detached runtime image")?;
+            tpm_derive::extend_code_pcr(&img.measurement())
+                .context("measure the runtime image into PCR14")?;
+            Source::Detached(img)
+        }
+    };
+
     // Partitions on the boot device.
     let device = blockdev::find_boot_device().context("find boot device")?;
     let (runtime_part, data_part, wrote_gpt) =
-        blockdev::ensure_partitions(&device, runtime_lbas(payload.rootfs_erofs.len()))
+        blockdev::ensure_partitions(&device, runtime_lbas(source.runtime_bytes()))
             .context("ensure partitions")?;
 
     // The firmware measured the GPT this boot started with (PCR5; PCR2 on GCE TDX), and the data
@@ -67,15 +81,31 @@ fn run() -> Result<()> {
     // XTS data key, bound to PCR14 (code+rootfs) + PCR15 (config) + the rest.
     let key = tpm_derive::derive_data_key().context("derive data key")?;
 
-    // Verity runtime (ro) = the overlay lower; flush-if-mismatch.
-    let rt = blockdev::RuntimeImage {
-        blob: &payload.rootfs_erofs,
-        root_hash: &payload.verity.root_hash,
-        salt: &payload.verity.salt,
-        data_blocks: payload.verity.data_blocks,
-    };
+    // Verity runtime (ro) = the overlay lower; fill p2 only if the whole image doesn't verify.
     pivot::mkdir(LOWER);
-    let flushed = blockdev::verity_mount(&runtime_part, &rt, LOWER).context("verity runtime")?;
+    let flushed = match &source {
+        Source::Appended(p) => blockdev::verity_mount(
+            &runtime_part,
+            &blockdev::VerityTable {
+                root_hash: &p.verity.root_hash,
+                salt: &p.verity.salt,
+                data_blocks: p.verity.data_blocks,
+            },
+            LOWER,
+            &|part| blockdev::flush_image(part, &p.rootfs_erofs),
+        ),
+        Source::Detached(img) => blockdev::verity_mount(
+            &runtime_part,
+            &blockdev::VerityTable {
+                root_hash: &img.root_hash,
+                salt: &img.salt,
+                data_blocks: img.data_blocks,
+            },
+            LOWER,
+            &|part| img.download_to(part),
+        ),
+    }
+    .context("verity runtime")?;
 
     // Ephemeral writable root: overlay(lower = erofs ro+verity, upper = tmpfs). The merged root is
     // pure verity'd erofs at boot; runtime writes hit RAM and never persist to shadow the code.
@@ -108,8 +138,29 @@ fn run() -> Result<()> {
 
     // Encrypted persistent /data inside the new root — the ONLY thing that survives a reboot.
     pivot::mkdir(DATA);
-    let reinit = blockdev::crypt_mount_or_mkfs(&data_part, &key, &payload.data_base, DATA)
-        .context("encrypted /data")?;
+    let reinit = match &source {
+        Source::Appended(p) => blockdev::crypt_mount_or_mkfs(
+            &data_part,
+            &key,
+            &|mapper| blockdev::flush_image(mapper, &p.data_base),
+            DATA,
+        ),
+        // The ext4 base rides gzipped inside the image's verified data blocks.
+        Source::Detached(img) => blockdev::crypt_mount_or_mkfs(
+            &data_part,
+            &key,
+            &|mapper| {
+                blockdev::flush_gzip(
+                    Path::new(blockdev::RUNTIME_MAPPER),
+                    img.base_offset(),
+                    img.base_len,
+                    mapper,
+                )
+            },
+            DATA,
+        ),
+    }
+    .context("encrypted /data")?;
 
     // Attestation chain in an ephemeral tmpfs /run/lockboot for /init to read.
     pivot::mkdir(RUN);
@@ -174,9 +225,27 @@ fn write_attestations(cfg: &[u8]) {
     let _ = std::fs::write(format!("{ATTEST_DIR}/stage2.attest"), hex);
 }
 
+/// Where the runtime image comes from.
+enum Source {
+    /// Appended to the loader as a zip (measured as part of the loader by stage1).
+    Appended(payload::Payload<'static>),
+    /// Pinned by the config and fetched onto p2 (measured into PCR14 by the loader).
+    Detached(image::Image),
+}
+
+impl Source {
+    /// Bytes the runtime image occupies on p2 (data blocks ++ hash tree).
+    fn runtime_bytes(&self) -> u64 {
+        match self {
+            Source::Appended(p) => p.rootfs_erofs.len() as u64,
+            Source::Detached(img) => img.size_bytes(),
+        }
+    }
+}
+
 /// p2 size in 512-byte LBAs to hold the runtime image (erofs ++ hash tree), with headroom, so
 /// `ensure_partitions` always makes p2 fit without a hand-tuned constant (it re-aligns to 1 MiB).
-fn runtime_lbas(img_len: usize) -> u64 {
+fn runtime_lbas(img_len: u64) -> u64 {
     const SLACK: u64 = 1 << 20; // 1 MiB
-    (img_len as u64 + SLACK).div_ceil(512)
+    (img_len + SLACK).div_ceil(512)
 }
