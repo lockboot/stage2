@@ -107,10 +107,9 @@ dependencies = [
  "blockdev",
  "libc",
  "lockboot-http",
+ "lockboot-image",
+ "lockboot-metadata",
  "payload",
- "serde",
- "serde_json",
- "sha2",
  "tpm-derive",
 ]
 
@@ -362,6 +361,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
+
+[[package]]
 name = "ed25519-dalek"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -609,12 +614,44 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lockboot-http"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=7fcd0422b88513421a1f7b5eee58048510f98edd#7fcd0422b88513421a1f7b5eee58048510f98edd"
+source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
 dependencies = [
  "getrandom 0.2.17",
  "rustls",
  "rustls-rustcrypto",
  "webpki-roots",
+]
+
+[[package]]
+name = "lockboot-image"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+dependencies = [
+ "lockboot-metadata",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "lockboot-metadata"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+dependencies = [
+ "base64",
+ "lockboot-sign",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lockboot-sign"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+dependencies = [
+ "base64",
+ "ed25519-compact",
+ "sha2",
 ]
 
 [[package]]

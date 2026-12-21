@@ -365,21 +365,6 @@ pub fn verity_mount(
     Ok(filled)
 }
 
-/// Blocks in a dm-verity (format 1, sha256, 4096-byte blocks) hash tree over `data_blocks`: each
-/// level holds one 32-byte digest per block of the level below, up to a single top block.
-pub fn hash_tree_blocks(data_blocks: u64) -> u64 {
-    const PER_BLOCK: u64 = VERITY_BLOCK / 32;
-    let mut total = 0;
-    let mut level = data_blocks;
-    loop {
-        level = level.div_ceil(PER_BLOCK);
-        total += level;
-        if level <= 1 {
-            return total;
-        }
-    }
-}
-
 /// Map dm-verity over `part` and read it end to end. If every block verifies, return the mapping,
 /// left up so the blocks just read stay cached for the mount; otherwise tear it down and return
 /// `None`.

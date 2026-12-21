@@ -1,7 +1,7 @@
 {
   "schema": "pcr-replay/v1",
   "name": "stage2-detached",
-  "about": "The stage2 loader in detached mode (nothing appended; the config pins the runtime image under _image.<arch>), from stage1's handoff to its payload's /init: it binds the config it was handed (stdin) into PCR15, then measures the image's pinned table into PCR14 before using it. The config bytes are as for stage2.replay.json. The image input is the measurement bootstrap's image.rs computes: sha256 of \"lockboot.v1.stage2.image\\nverity 1 sha256 4096 4096 <data_blocks> <data_blocks> <root_hash> <salt>\\nbase <base_block> <base_len>\\n\" from the release's image.json (everything but the url). Same for both arches; static (workspace tools/pcr-replay verifies it).",
+  "about": "The stage2 loader in detached mode (nothing appended; the config pins the runtime image under _image.<arch>), from stage1's handoff to its payload's /init: it binds the config it was handed (stdin) into PCR15, then measures the image's pinned table into PCR14 before using it. The config bytes are as for stage2.replay.json. The image input is what `lockboot-cli image measure image.json` prints: sha256 of \"lockboot.v1.stage2.image\\nverity 1 sha256 4096 4096 <data_blocks> <data_blocks> <root_hash> <salt>\\nbase <base_block> <base_len>\\n\" from the release's image.json (everything but the url). Same for both arches; static (workspace tools/pcr-replay verifies it).",
   "inputs": {
     "config": {"about": "sha256 of the exact config bytes stage2 received on stdin"},
     "image": {"about": "sha256 of the detached image's canonical table (see about)"}
