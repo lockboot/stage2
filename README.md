@@ -70,7 +70,8 @@ by default. Serve the resulting `stage2` as your payload; stage0/stage1 admit it
 2. **Bind the config**: hash the verbatim stdin JSON into **PCR 15**, then rewind fd 0 so the
    workload reads the exact same bytes.
 3. **Derive keys** from the TPM, bound to the boot-chain PCRs (see below).
-4. **Runtime (p2)** — flush the erofs to the partition only if it doesn't already verify, then
+4. **Runtime (p2)** — read the whole image through dm-verity on every boot and rewrite it if any
+   block fails (once: an image that still fails halts the boot), then
    **dm-verity**-mount it read-only.
 5. **Root** — assemble an **overlay**: the verity'd erofs as the immutable lower, a **tmpfs**
    upper. The merged `/` is therefore *pure verity'd erofs at every boot* — runtime writes hit RAM

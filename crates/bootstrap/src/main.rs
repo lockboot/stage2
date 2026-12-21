@@ -81,7 +81,7 @@ fn run() -> Result<()> {
     // XTS data key, bound to PCR14 (code+rootfs) + PCR15 (config) + the rest.
     let key = tpm_derive::derive_data_key().context("derive data key")?;
 
-    // Verity runtime (ro) = the overlay lower; fill p2 only if it doesn't already verify.
+    // Verity runtime (ro) = the overlay lower; fill p2 only if the whole image doesn't verify.
     pivot::mkdir(LOWER);
     let flushed = match &source {
         Source::Appended(p) => blockdev::verity_mount(
@@ -93,7 +93,6 @@ fn run() -> Result<()> {
             },
             LOWER,
             &|part| blockdev::flush_image(part, &p.rootfs_erofs),
-            false,
         ),
         Source::Detached(img) => blockdev::verity_mount(
             &runtime_part,
@@ -104,7 +103,6 @@ fn run() -> Result<()> {
             },
             LOWER,
             &|part| img.download_to(part),
-            true,
         ),
     }
     .context("verity runtime")?;

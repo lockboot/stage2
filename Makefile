@@ -128,6 +128,7 @@ build-x86_64 build-aarch64: build-%:
 # rootfs.img + image.json it fetches (mkruntime.sh --detached).
 INIT_PAYLOAD ?= pivot-init
 DETACHED     ?=
+CORRUPT      ?=
 
 pack:
 	@echo "needs an arch suffix, e.g. 'make pack-x86_64'." >&2; exit 2
@@ -203,6 +204,7 @@ PERSIST_GROW     ?= 268435456   # bytes to grow the boot.disk copy (room for p2 
 # boots it on a GROWN disk. pivot-init verifies config passthrough + attestations + /data
 # persistence + overlay-root ephemerality across an in-guest reboot. DETACHED=1 serves the bare
 # loader and the runtime image separately, the image pinned by _image.<arch> in the user-data.
+# CORRUPT=1 has pivot-init damage the image on p2 before it reboots; the loader must refill it.
 .PHONY: test-pivot
 test-pivot:
 	@echo "needs an arch suffix, e.g. 'make test-pivot-x86_64'." >&2; exit 2
@@ -223,6 +225,7 @@ test-pivot-%: pack-%
 		cp "build/$*/pack/rootfs.img" "$$D/rootfs.img"; \
 		IMG=$$(printf '  "_image": { "%s": { "url": "%s/rootfs.img", %s },' "$*" "$$H" "$$(sed 's/^{//' "build/$*/pack/image.json")"); \
 	fi; \
+	if [ -n "$(CORRUPT)" ]; then IMG="$$IMG  \"corrupt_runtime\": true,"; fi; \
 	printf '{\n  "container": { "image": "docker.io/library/busybox@sha256:%064d" },\n%s\n  "_stage1": { "%s": { "payload": { "url": "%s/linux.efi", "sha256": "%s" } } },\n  "_stage2": { "%s": { "payload": { "url": "%s/stage2", "sha256": "%s" } } }\n}\n' \
 		0 "$$IMG" "$*" "$$H" "$$UKI_SHA" "$*" "$$H" "$$S2_SHA" > "$$D/user-data.json"; \
 	echo "user-data: UKI $$UKI_SHA  stage2(loader+$(INIT_PAYLOAD)) $$S2_SHA"; \
@@ -234,12 +237,14 @@ test-pivot-%: pack-%
 			$(if $(HARNESS_TIMEOUT),--timeout $(HARNESS_TIMEOUT))
 
 # ---- Self-test: stage2's part of the workspace `make selftest` (PASS/FAIL, non-zero on FAIL) ----
-# Three full-chain runs through test-pivot:
+# Four full-chain runs through test-pivot:
 #   pivot  pivot-init on the default grown disk: config + attestation + /data resize + persistence
 #          + overlay-root ephemerality across an in-guest reboot (PIVOT_TEST=PASS).
 #   detached  the same with DETACHED=1. The image must be fetched exactly once: the warm boot finds
 #          it on p2 and skips the download. Counted in the HTTP server's log, not the loader's
 #          console line, which kernel messages can split.
+#   repair  detached with CORRUPT=1: the warm boot must find the damaged block and fetch the image
+#          a second time, exactly.
 #   grow   grow-probe on a 10 GiB sparse grow: /data grows past one ext4 meta_bg (~8 GiB), fresh
 #          read/write, sparse hole reads zero (GROW_TEST=PASS). The sparse file costs no host disk;
 #          the time is guest-side resize + I/O (~30 s measured on both arches).
@@ -252,13 +257,14 @@ selftest:
 	@echo "needs an arch suffix, e.g. 'make selftest-x86_64'." >&2; exit 2
 selftest-%:
 	@fail=0; T=$(SELFTEST_TIMEOUT_$*); sum="build/$*/selftest.summary"; mkdir -p build/$*; : > "$$sum"; \
-	for m in "pivot:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init" "detached:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init DETACHED=1" "grow:GROW_TEST=PASS:INIT_PAYLOAD=grow-probe PERSIST_GROW=10G"; do \
+	for m in "pivot:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init" "detached:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init DETACHED=1" "repair:PIVOT_TEST=PASS:INIT_PAYLOAD=pivot-init DETACHED=1 CORRUPT=1" "grow:GROW_TEST=PASS:INIT_PAYLOAD=grow-probe PERSIST_GROW=10G"; do \
 		name="$${m%%:*}"; rest="$${m#*:}"; marker="$${rest%%:*}"; vars="$${rest#*:}"; \
 		log="build/$*/selftest-$$name.log"; \
 		echo "==================== stage2 test [$$name] $$vars -> $$log"; \
 		$(MAKE) --no-print-directory test-pivot-$* $$vars HARNESS_TIMEOUT=$$T > "$$log" 2>&1 || true; \
 		ok=1; grep -q "$$marker" "$$log" || ok=0; \
-		if [ "$$name" = detached ] && [ "$$(grep -c 'GET /rootfs.img ' "$$log")" != 1 ]; then ok=0; fi; \
+		case "$$name" in detached) want=1 ;; repair) want=2 ;; *) want=0 ;; esac; \
+		[ "$$(grep -c 'GET /rootfs.img ' "$$log")" = "$$want" ] || ok=0; \
 		if [ "$$ok" = 1 ]; then \
 			echo "PASS [$$name]" | tee -a "$$sum"; \
 		else \

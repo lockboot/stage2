@@ -340,52 +340,29 @@ const VERITY_NAME: &str = "runtime";
 pub const RUNTIME_MAPPER: &str = "/dev/mapper/runtime";
 const VERITY_BLOCK: u64 = 4096;
 const SECTORS_PER_BLOCK: u64 = VERITY_BLOCK / 512; // 8
-/// erofs superblock: little-endian magic 0xE0F5E1E2 at byte offset 1024.
-const EROFS_MAGIC: u32 = 0xE0F5_E1E2;
-const EROFS_SB_OFFSET: u64 = 1024;
 
-/// Bring the runtime partition up read-only at `mountpoint`, calling `fill(p2)` to lay the image
-/// down only if what's already there doesn't verify. dm-verity is its own comparator: creating
-/// the mapping always succeeds (verity validates lazily, on read), so we probe by reading the
-/// erofs superblock through the mapper — a clean read means p2 already holds exactly this image
-/// (warm, no write); an EIO (empty/stale/torn) triggers a fill and retry. With `verify_all`, a
-/// fresh fill is then read end to end through the mapper, so a bad image fails here rather than
-/// as an EIO later. Self-healing and idempotent. Returns `true` if it (re)filled p2.
+/// Bring the runtime partition up read-only at `mountpoint`. Every boot reads the whole image
+/// through dm-verity first; if any block fails (empty, stale, half-written or corrupted p2),
+/// `fill(p2)` lays the image down again and the whole image is checked once more. One fill at
+/// most: an image that still fails is an error, never a retry. dm-verity stays in place after the
+/// mount, since the disk can change underneath us. Returns `true` if it (re)filled p2.
 pub fn verity_mount(
     part: &Path,
     table: &VerityTable,
     mountpoint: &str,
     fill: &dyn Fn(&Path) -> Result<()>,
-    verify_all: bool,
 ) -> Result<bool> {
-    if verity_try_mount(part, table, mountpoint)? {
-        return Ok(false); // warm: p2 already holds this image
-    }
-    // Empty/stale/torn -> lay the image down and try once more.
-    fill(part)?;
-    if verify_all {
-        let mapper = verity_open(VERITY_NAME, part, table)?;
-        let all = read_all(&mapper);
-        dm::remove(VERITY_NAME)?;
-        all.context("runtime image fails dm-verity")?;
-    }
-    if !verity_try_mount(part, table, mountpoint)? {
-        bail!("runtime image fails dm-verity even after filling p2 (bad image or short p2?)");
-    }
-    Ok(true) // cold / upgrade
-}
-
-/// Read `dev` to the end; a dm-verity mismatch anywhere surfaces as an error (EIO).
-fn read_all(dev: &Path) -> Result<()> {
-    let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {}
-            Err(e) => return Err(e).with_context(|| format!("read {}", dev.display())),
+    let (mapper, filled) = match verity_verified(part, table)? {
+        Some(mapper) => (mapper, false),
+        None => {
+            fill(part)?;
+            let mapper = verity_verified(part, table)?
+                .context("runtime image fails dm-verity even after filling p2")?;
+            (mapper, true)
         }
-    }
+    };
+    mount_fs(&mapper, mountpoint, "erofs", libc::MS_RDONLY, None)?;
+    Ok(filled)
 }
 
 /// Blocks in a dm-verity (format 1, sha256, 4096-byte blocks) hash tree over `data_blocks`: each
@@ -403,18 +380,16 @@ pub fn hash_tree_blocks(data_blocks: u64) -> u64 {
     }
 }
 
-/// Map dm-verity over `part` and, if block 0 verifies as erofs, mount it read-only.
-/// On a verity mismatch the probe read returns EIO; we tear the mapping down and report
-/// `false` so the caller can flush.
-fn verity_try_mount(part: &Path, table: &VerityTable, mountpoint: &str) -> Result<bool> {
+/// Map dm-verity over `part` and read it end to end. If every block verifies, return the mapping,
+/// left up so the blocks just read stay cached for the mount; otherwise tear it down and return
+/// `None`.
+fn verity_verified(part: &Path, table: &VerityTable) -> Result<Option<PathBuf>> {
     let mapper = verity_open(VERITY_NAME, part, table)?;
-    if probe_erofs(&mapper)? {
-        mount_fs(&mapper, mountpoint, "erofs", libc::MS_RDONLY, None)?;
-        Ok(true)
-    } else {
-        dm::remove(VERITY_NAME)?;
-        Ok(false)
+    if reads_clean(&mapper)? {
+        return Ok(Some(mapper));
     }
+    dm::remove(VERITY_NAME)?;
+    Ok(None)
 }
 
 /// Create a dm-verity mapping named `name` over `part` (data blocks and hash tree share the
@@ -438,16 +413,18 @@ fn verity_open(name: &str, part: &Path, img: &VerityTable) -> Result<PathBuf> {
     )
 }
 
-/// Read the erofs magic through `dev`; a dm-verity failure on the underlying block reads as
-/// EIO, which we translate to "does not verify" (⇒ flush) rather than a hard error.
-fn probe_erofs(dev: &Path) -> Result<bool> {
+/// Read `dev` to the end. dm-verity reports a block that doesn't match as EIO, which is `false`
+/// (the image needs filling); any other error is a hard error.
+fn reads_clean(dev: &Path) -> Result<bool> {
     let mut f = File::open(dev).with_context(|| format!("open {}", dev.display()))?;
-    f.seek(SeekFrom::Start(EROFS_SB_OFFSET))?;
-    let mut b = [0u8; 4];
-    match f.read_exact(&mut b) {
-        Ok(()) => Ok(u32::from_le_bytes(b) == EROFS_MAGIC),
-        Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("probe erofs superblock on {}", dev.display())),
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => return Ok(false),
+            Err(e) => return Err(e).with_context(|| format!("read {}", dev.display())),
+        }
     }
 }
 

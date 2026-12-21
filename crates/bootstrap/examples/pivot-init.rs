@@ -8,6 +8,8 @@
 //!           ephemeral probe; reboot.
 //!   boot 2: [persist] the /data sentinel survived; [integrity] the overlay-root probe did NOT
 //!           (ephemeral). Then PASS.
+//! With `"corrupt_runtime"` in the config, boot 1 also damages a block in the middle of the runtime
+//! image on p2, so boot 2 shows whether the loader noticed and refilled it.
 //! Every boot also prints the evidence an off-machine check needs (workspace
 //! `tools/cloudtest/`): the config digest, stage1's attestation and every PCR.
 //! Not production.
@@ -60,6 +62,9 @@ fn run(cfg: &[u8]) -> Result<bool> {
         check_resized()?;
         fs::write(EPHEMERAL_PROBE, b"x").context("write ephemeral probe to /")?;
         fs::write(SENTINEL_FILE, SENTINEL).context("write sentinel to /data")?;
+        if String::from_utf8_lossy(cfg).contains("corrupt_runtime") {
+            corrupt_runtime()?;
+        }
         unsafe { libc::sync() };
         return Ok(false); // reboot
     }
@@ -145,6 +150,39 @@ fn dump_evidence(cfg: &[u8]) {
         }
     }
     println!("=== PCR-DUMP-END ===");
+}
+
+/// [corrupt] invert one block in the middle of the runtime image, on the raw partition under
+/// dm-verity (found through sysfs: the mapping named "runtime" and its one slave).
+fn corrupt_runtime() -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    const BLOCK: u64 = 4096;
+    for e in fs::read_dir("/sys/block")? {
+        let dir = e?.path();
+        let name = fs::read_to_string(dir.join("dm/name")).unwrap_or_default();
+        if name.trim() != "runtime" {
+            continue;
+        }
+        let sectors: u64 = fs::read_to_string(dir.join("size"))?.trim().parse()?;
+        let slave = fs::read_dir(dir.join("slaves"))?
+            .next()
+            .context("runtime mapping has no slave")??;
+        let dev = Path::new("/dev").join(slave.file_name());
+        let block = sectors * 512 / BLOCK / 2;
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dev)
+            .with_context(|| format!("open {} to corrupt it", dev.display()))?;
+        let mut buf = [0u8; BLOCK as usize];
+        f.read_exact_at(&mut buf, block * BLOCK)?;
+        buf.iter_mut().for_each(|b| *b = !*b);
+        f.write_all_at(&buf, block * BLOCK)?;
+        f.sync_all()?;
+        println!("[corrupt] inverted block {block} of {}", dev.display());
+        return Ok(());
+    }
+    bail!("no dm mapping named runtime");
 }
 
 // ---- helpers ----
