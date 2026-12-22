@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 libc = { workspace = true }
+# The partition type GUIDs that identify the boot disk.
+lockboot-bootdisk = { workspace = true }
 # GPT partition table read/grow/create (pure Rust).
 gpt = { workspace = true }
 uuid = { workspace = true }

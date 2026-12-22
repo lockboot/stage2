@@ -13,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use gpt::partition::Partition;
 use gpt::partition_types::{OperatingSystem, Type};
 use gpt::GptConfig;
+use lockboot_bootdisk::{DATA_TYPE_GUID, ESP_TYPE_GUID};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -21,90 +22,9 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// Locate the lockboot boot disk among all attached whole disks, **failing loud on any
-/// ambiguity** rather than guessing which volume to partition/encrypt. Identification,
-/// in order of confidence:
-///   1. a disk already carrying our **data** partition (definitive — a prior boot
-///      stamped it; survives extra disks and reboots);
-///   2. otherwise a disk with an **EFI System Partition** (first boot, before we've
-///      partitioned). Exactly one must match; zero or several is a hard error.
-///
-/// TODO: once stage0 hardcodes a fixed lockboot disk GUID (today it's derived from the
-/// stage0.efi hash, so it changes per release), prefer matching that — unambiguous even
-/// with multiple bootable disks, and it stabilizes the GPT/PCR5.
-pub fn find_boot_device() -> Result<PathBuf> {
-    let mut data_disks = Vec::new();
-    let mut esp_disks = Vec::new();
-    for dev in enumerate_whole_disks()? {
-        match disk_role(&dev) {
-            Role::Data => data_disks.push(dev),
-            Role::Esp => esp_disks.push(dev),
-            Role::None => {}
-        }
-    }
-    match data_disks.len() {
-        1 => return Ok(data_disks.remove(0)),
-        0 => {}
-        n => bail!("{n} disks carry the lockboot data partition — refusing to guess"),
-    }
-    match esp_disks.len() {
-        1 => Ok(esp_disks.remove(0)),
-        0 => bail!("no lockboot boot disk found (no data partition, no ESP)"),
-        n => bail!("{n} disks have an ESP — cannot identify the boot disk (fail closed)"),
-    }
-}
-
-enum Role {
-    Data,
-    Esp,
-    None,
-}
-
-/// Classify a disk by reading its GPT: does it hold our data partition, or an ESP?
-fn disk_role(dev: &Path) -> Role {
-    let Ok(disk) = GptConfig::new().writable(false).open(dev) else {
-        return Role::None;
-    };
-    let data = Uuid::parse_str(DATA_TYPE_GUID).unwrap();
-    let esp = Uuid::parse_str(ESP_TYPE_GUID).unwrap();
-    let mut has_esp = false;
-    for p in disk.partitions().values() {
-        if p.part_type_guid.guid == data {
-            return Role::Data;
-        }
-        if p.part_type_guid.guid == esp {
-            has_esp = true;
-        }
-    }
-    if has_esp {
-        Role::Esp
-    } else {
-        Role::None
-    }
-}
-
-/// Whole block devices from `/sys/block` (skipping partitions, loop/ram/dm/md/sr).
-fn enumerate_whole_disks() -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir("/sys/block").context("read /sys/block")? {
-        let name = entry?.file_name();
-        let n = name.to_string_lossy();
-        if ["loop", "ram", "sr", "dm-", "md", "zram", "fd", "nbd"]
-            .iter()
-            .any(|p| n.starts_with(p))
-        {
-            continue;
-        }
-        out.push(PathBuf::from(format!("/dev/{n}")));
-    }
-    Ok(out)
-}
-
 /// GPT partition type GUIDs. The ESP is the standard EFI System Partition type; the two
 /// we own are fixed application-specific GUIDs so bootstrap finds them by type.
-const ESP_TYPE_GUID: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 const RUNTIME_TYPE_GUID: &str = "0b7e5a1c-9f4d-4c2a-8b3e-1a2b3c4d5e6f";
-const DATA_TYPE_GUID: &str = "1c8f6b2d-af5e-4d3b-9c4f-2b3c4d5e6f70";
 
 /// Deterministic *unique* partition GUIDs, matching stage0's LOCKBOOT role scheme
 /// (disk=0, ESP=1) — runtime=2, data=3. Fixed so the rebuilt GPT is byte-stable across

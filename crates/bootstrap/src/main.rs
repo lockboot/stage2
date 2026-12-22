@@ -65,7 +65,7 @@ fn run() -> Result<()> {
     };
 
     // Partitions on the boot device.
-    let device = blockdev::find_boot_device().context("find boot device")?;
+    let device = lockboot_bootdisk::find().context("find boot device")?;
     let (runtime_part, data_part, wrote_gpt) =
         blockdev::ensure_partitions(&device, runtime_lbas(source.runtime_bytes()))
             .context("ensure partitions")?;

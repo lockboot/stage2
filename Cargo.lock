@@ -96,6 +96,7 @@ dependencies = [
  "flate2",
  "gpt",
  "libc",
+ "lockboot-bootdisk",
  "uuid",
 ]
 
@@ -106,6 +107,7 @@ dependencies = [
  "anyhow",
  "blockdev",
  "libc",
+ "lockboot-bootdisk",
  "lockboot-http",
  "lockboot-image",
  "lockboot-metadata",
@@ -612,9 +614,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "lockboot-bootdisk"
+version = "0.1.0"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "lockboot-http"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "getrandom 0.2.17",
  "rustls",
@@ -625,7 +635,7 @@ dependencies = [
 [[package]]
 name = "lockboot-image"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "lockboot-metadata",
  "serde",
@@ -636,7 +646,7 @@ dependencies = [
 [[package]]
 name = "lockboot-metadata"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "base64",
  "lockboot-sign",
@@ -647,7 +657,7 @@ dependencies = [
 [[package]]
 name = "lockboot-sign"
 version = "0.1.0"
-source = "git+https://github.com/lockboot/common?rev=6fa39b5878a38fa6a28c4d95925678f7791ce5ee#6fa39b5878a38fa6a28c4d95925678f7791ce5ee"
+source = "git+https://github.com/lockboot/common?rev=5a682d612e27ccb3ec0b006c48b31138a4991dde#5a682d612e27ccb3ec0b006c48b31138a4991dde"
 dependencies = [
  "base64",
  "ed25519-compact",

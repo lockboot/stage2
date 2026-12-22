@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 libc = { workspace = true }
 anyhow = { workspace = true }
+lockboot-bootdisk = { workspace = true }
 lockboot-http = { workspace = true }
 lockboot-image = { workspace = true }
 lockboot-metadata = { workspace = true }
