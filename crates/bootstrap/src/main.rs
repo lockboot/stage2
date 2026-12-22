@@ -58,14 +58,14 @@ fn run() -> Result<()> {
         Some(p) => Source::Appended(p),
         None => {
             let img = image::from_config(&cfg).context("detached runtime image")?;
-            tpm_derive::extend_code_pcr(&img.measurement())
+            tpm_derive::extend_code_pcr(&img.table.measurement())
                 .context("measure the runtime image into PCR14")?;
             Source::Detached(img)
         }
     };
 
     // Partitions on the boot device.
-    let device = blockdev::find_boot_device().context("find boot device")?;
+    let device = lockboot_bootdisk::find().context("find boot device")?;
     let (runtime_part, data_part, wrote_gpt) =
         blockdev::ensure_partitions(&device, runtime_lbas(source.runtime_bytes()))
             .context("ensure partitions")?;
@@ -97,12 +97,12 @@ fn run() -> Result<()> {
         Source::Detached(img) => blockdev::verity_mount(
             &runtime_part,
             &blockdev::VerityTable {
-                root_hash: &img.root_hash,
-                salt: &img.salt,
-                data_blocks: img.data_blocks,
+                root_hash: &img.table.root_hash,
+                salt: &img.table.salt,
+                data_blocks: img.table.data_blocks,
             },
             LOWER,
-            &|part| img.download_to(part),
+            &|part| image::download_to(img, part),
         ),
     }
     .context("verity runtime")?;
@@ -152,8 +152,8 @@ fn run() -> Result<()> {
             &|mapper| {
                 blockdev::flush_gzip(
                     Path::new(blockdev::RUNTIME_MAPPER),
-                    img.base_offset(),
-                    img.base_len,
+                    img.table.base_offset(),
+                    img.table.base_len,
                     mapper,
                 )
             },
@@ -230,7 +230,7 @@ enum Source {
     /// Appended to the loader as a zip (measured as part of the loader by stage1).
     Appended(payload::Payload<'static>),
     /// Pinned by the config and fetched onto p2 (measured into PCR14 by the loader).
-    Detached(image::Image),
+    Detached(lockboot_image::Image),
 }
 
 impl Source {
@@ -238,7 +238,7 @@ impl Source {
     fn runtime_bytes(&self) -> u64 {
         match self {
             Source::Appended(p) => p.rootfs_erofs.len() as u64,
-            Source::Detached(img) => img.size_bytes(),
+            Source::Detached(img) => img.table.size_bytes(),
         }
     }
 }
